@@ -7,7 +7,7 @@ assignees: ''
 ---
 
 **Descripción**
-Como [rol,tipo de usuario], quiero [acción/funcionalidad], para [beneficio/propósito].
+Como [rol o tipo de usuario], quiero [acción/funcionalidad], para [beneficio/propósito].
 
 **Criterios de aceptación**
 - [ ] Criterio 1

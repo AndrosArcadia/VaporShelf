@@ -33,14 +33,22 @@ services:
 
   minio:
     # SeaweedFS como almacenamiento de objetos compatible con la API S3.
-    image: chrislusf/seaweedfs:latest
-    # -ip.bind=0.0.0.0 fuerza la escucha en todas las interfaces (evita fallos en localhost).
-    command: server -dir=/data -ip.bind=0.0.0.0 -filer -s3 -s3.port=9000
+    # Versión fijada por etiqueta y digest: la etiqueta documenta la versión y el
+    # digest garantiza que la imagen no cambia aunque se vuelva a publicar.
+    image: chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
+    # El entrypoint genera las identidades S3 a partir de las variables de entorno
+    # antes de arrancar el servidor; sin ellas SeaweedFS admite acceso anónimo.
+    entrypoint: ["/bin/sh", "/etc/seaweedfs/entrypoint.sh"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    # Solo se publica el endpoint S3 (necesario para las URLs prefirmadas). El Filer
+    # (8888) no se expone porque su API HTTP no aplica la autenticación S3.
     ports:
       - "9000:9000"  # Endpoint API S3
-      - "8888:8888"  # Interfaz web del Filer para inspeccionar buckets/archivos
     volumes:
       - minio_data:/data
+      - ./seaweedfs/entrypoint.sh:/etc/seaweedfs/entrypoint.sh:ro
     networks:
       - vaporshelf_net
     # Se verifica explícitamente 127.0.0.1 para evitar problemas de resolución IPv6 con localhost.
@@ -57,7 +65,7 @@ services:
       - "8000:8000"
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
-      # MINIO_ENDPOINT resuelve por DNS interno; MINIO_PUBLIC_URL se usa para URLs firmadas desde el host.
+      # MINIO_ENDPOINT resuelve por DNS interno; MINIO_PUBLIC_URL se usa para URLs prefirmadas desde el host.
       MINIO_ENDPOINT: minio:9000
       MINIO_PUBLIC_URL: http://localhost:9000
       MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
@@ -70,6 +78,14 @@ services:
         condition: service_healthy
     networks:
       - vaporshelf_net
+    # La imagen slim no incluye curl ni wget: se consulta /health con Python, que
+    # termina con error si la petición falla o no devuelve un código 2xx.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   tracker_service:
     build: ./tracker_service
@@ -78,11 +94,22 @@ services:
     environment:
       REDIS_HOST: ${REDIS_HOST}
       REDIS_PORT: ${REDIS_PORT}
+      # Comunicación REST interna con el catálogo por DNS de la red de contenedores.
+      CATALOG_SERVICE_URL: http://catalog_service:8000
     depends_on:
       redis:
         condition: service_healthy
+      # El tracker valida cada documento contra el catálogo antes de registrar progreso.
+      catalog_service:
+        condition: service_healthy
     networks:
       - vaporshelf_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
 # Red interna aislada: solo se exponen al host las APIs y S3, nunca Postgres ni Redis.
 networks:
