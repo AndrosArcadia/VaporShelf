@@ -100,7 +100,7 @@ jobs:
             -e MINIO_ROOT_PASSWORD=testminiopassword \
             -v "$PWD/seaweedfs/entrypoint.sh:/etc/seaweedfs/entrypoint.sh:ro" \
             --entrypoint /bin/sh \
-            chrislusf/seaweedfs:latest \
+            chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9 \
             /etc/seaweedfs/entrypoint.sh
           for i in $(seq 1 30); do
             if curl -s http://127.0.0.1:9000/ >/dev/null; then

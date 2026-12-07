@@ -33,7 +33,9 @@ services:
 
   minio:
     # SeaweedFS como almacenamiento de objetos compatible con la API S3.
-    image: chrislusf/seaweedfs:latest
+    # Versión fijada por etiqueta y digest: la etiqueta documenta la versión y el
+    # digest garantiza que la imagen no cambia aunque se vuelva a publicar.
+    image: chrislusf/seaweedfs:4.55@sha256:7ca46aeae2f223b37e5d91593c17ab37738eec6df6ab69b48a0487f7643342b9
     # El entrypoint genera las identidades S3 a partir de las variables de entorno
     # antes de arrancar el servidor; sin ellas SeaweedFS admite acceso anónimo.
     entrypoint: ["/bin/sh", "/etc/seaweedfs/entrypoint.sh"]
