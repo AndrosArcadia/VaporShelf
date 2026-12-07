@@ -1,0 +1,12 @@
+# Configuración común de Ruff para ambos microservicios (local y CI).
+target-version = "py312"
+line-length = 88
+
+[lint]
+# E/F: errores de estilo y de Python (pyflakes); I: orden de imports (isort).
+select = ["E", "F", "I"]
+
+[lint.isort]
+# Cada microservicio expone su código como paquete 'app'; sin esta indicación,
+# Ruff lo trataría como dependencia de terceros en las pruebas.
+known-first-party = ["app"]

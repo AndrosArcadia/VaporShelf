@@ -158,6 +158,7 @@ Recupera el último punto de lectura guardado para el usuario indicado y su porc
 ├── .env.example                      # Plantilla de variables de entorno (sin secretos reales)
 ├── .gitignore                        # Exclusiones del repositorio (.env, .venv, cachés, etc.)
 ├── compose.yaml                      # Orquestación completa del entorno local
+├── ruff.toml                         # Configuración común de Ruff (reglas y orden de imports)
 └── README.md
 ```
 
@@ -172,7 +173,8 @@ Cada microservicio cuenta con su propio `Dockerfile` de producción (`catalog_se
   - *Etapa 2 (`runtime`):* Parte de una imagen limpia y copia únicamente los paquetes ya instalados desde `builder` hacia `/usr/local` junto con el directorio `app/`, reduciendo la superficie de ataque y el tamaño final del artefacto.
 - **Elección de imagen base minimalista (`python:3.12-slim`):** Se ha elegido la variante `slim` basada en Debian frente a la imagen completa `python:3.12` (mucho más pesada) y frente a `python:3.12-alpine`. Aunque Alpine es ligeramente más ligera en disco, utiliza `musl libc` en lugar de `glibc`, lo que suele obligar a compilar desde código fuente librerías nativas de Python (como `psycopg2-binary` o `pydantic`), añadiendo compiladores al contenedor y complicando la reproducibilidad. `python:3.12-slim` ofrece un tamaño contenido aprovechando *wheels* precompilados oficiales.
 - **Optimización de la caché de capas:** En la etapa de compilación se copia primero `requirements.txt` y se ejecutan las instalaciones antes de copiar el código fuente `app/`. Así, los cambios frecuentes en la lógica de la aplicación no invalidan la capa de dependencias.
-- **Principio de mínimo privilegio (usuario no root):** Se crea explícitamente un grupo y un usuario sin privilegios (`appgroup` y `appuser`) con identificador numérico fijo (`10001:10001`) y se cambia el contexto de ejecución con `USER 10001:10001`. De este modo el proceso `uvicorn` nunca se ejecuta como `root`.
+- **Principio de mínimo privilegio (usuario no root):** Se crea explícitamente un grupo y un usuario sin privilegios (`appgroup` y `appuser`) con identificador numérico fijo (`10001:10001`) y se cambia el contexto de ejecución con `USER 10001:10001`. De este modo el proceso `uvicorn` nunca se ejecuta como `root`. Además, el usuario se crea sin directorio personal (`--no-create-home`) y sin *shell* de inicio de sesión (`/usr/sbin/nologin`), ya que el proceso no los necesita.
+- **Variables de entorno de Python:** La etapa de ejecución define `PYTHONUNBUFFERED=1`, para que los *logs* se emitan sin búfer y aparezcan al instante en `docker logs`, y `PYTHONDONTWRITEBYTECODE=1`, para no generar archivos `.pyc` en tiempo de ejecución.
 - **Exposición de puertos y arranque:** Cada imagen documenta su puerto (`EXPOSE 8000` en `catalog_service` y `EXPOSE 8001` en `tracker_service`) y arranca `uvicorn` en formato *exec* escuchando en `0.0.0.0` para recibir tráfico dentro de la red de contenedores.
 
 ---
@@ -284,22 +286,24 @@ Ambos deben responder `{"status":"ok"}`.
 
 ## 10. Integración continua (CI) y registro de contenedores (GHCR)
 
-El flujo de trabajo `.github/workflows/ci.yml` (`CI - Build, Test and Publish`) automatiza la verificación de calidad, la ejecución de pruebas y la publicación de imágenes ante cada evento `push` o `pull_request` dirigido a la rama `main`. Opera bajo el principio de permisos mínimos (`contents: read` y `packages: write`).
+El flujo de trabajo `.github/workflows/ci.yml` (`CI - Build, Test and Publish`) automatiza la verificación de calidad, la ejecución de pruebas y la publicación de imágenes ante cada evento `push` o `pull_request` dirigido a la rama `main`. Opera bajo el principio de permisos mínimos: todos los *jobs* tienen únicamente `contents: read`, y solo `build-and-push` recibe además `packages: write` para publicar en GHCR.
 
 ### Fases del *pipeline*
 
 1. **`lint` (análisis estático):**
-   - Ejecuta **Ruff** (`astral-sh/ruff-action@v1`) sobre todo el código Python del repositorio para comprobar estilo, importaciones y errores sintácticos.
+   - Ejecuta **Ruff** (`astral-sh/ruff-action@v1`, fijado a la versión `0.6.9` de `requirements-dev.txt`) sobre todo el código Python del repositorio para comprobar estilo, orden de importaciones y errores sintácticos. Las reglas se definen en `ruff.toml`, compartido por la CI y la validación local.
    - Ejecuta **Hadolint** (`hadolint/hadolint-action@v3.1.0`) sobre `catalog_service/Dockerfile` y `tracker_service/Dockerfile` para garantizar las buenas prácticas de contenerización.
 2. **`unit-tests` (pruebas unitarias, depende de `lint`):**
    - Configura Python 3.12 y ejecuta `pytest tests/unit` en ambos microservicios sin dependencias de red ni bases de datos:
-     - `catalog_service`: valida la normalización y filtrado de extensiones de archivo (`pdf`, `epub`, rechazo de `exe`) la matriz de control de acceso (documentos públicos, propietarios, usuarios no autorizados y usuarios aprobados) y las reglas de las solicitudes de acceso (rechazo sobre documentos públicos o propios y conflicto ante solicitudes pendientes o aprobadas).
-     - `tracker_service`: valida el cálculo del porcentaje de lectura, el rechazo de rangos de páginas inválidos la construcción de claves en Redis (`progress:{user_id}:{doc_id}`) y la traducción de las respuestas de `catalog_service` (documento inexistente, acceso denegado o respuesta inesperada).
+     - `catalog_service`: valida la normalización y filtrado de extensiones de archivo (`pdf`, `epub`, rechazo de `exe`), la matriz de control de acceso (documentos públicos, propietarios, usuarios no autorizados y usuarios aprobados) y las reglas de las solicitudes de acceso (rechazo sobre documentos públicos o propios y conflicto ante solicitudes pendientes o aprobadas).
+     - `tracker_service`: valida el cálculo del porcentaje de lectura, el rechazo de rangos de páginas inválidos, la construcción de claves en Redis (`progress:{user_id}:{doc_id}`) y la traducción de las respuestas de `catalog_service` (documento inexistente, acceso denegado o respuesta inesperada).
 3. **`integration-tests` (pruebas de integración, depende de `unit-tests`):**
    - Levanta instancias reales de **PostgreSQL 16**, **Redis 7** y **SeaweedFS (S3)** en el *runner* y ejecuta `pytest tests/integration`:
-     - `catalog_service`: comprueba `/health` y ejercita el flujo completo de un documento privado (creación en PostgreSQL, denegación `403` a un tercero, creación de solicitud de acceso, aprobación por el propietario y obtención del enlace de descarga S3), verifica que la descarga exige URL prefirmada y cubre las reglas de las solicitudes de acceso (duplicados, listado por el propietario, reapertura tras denegación y revocación).
-     - `tracker_service`: comprueba `/health` y valida la persistencia y el aislamiento de sesiones de lectura concurrentes para distintos usuarios sobre un mismo documento en Redis, así como el rechazo de progreso sobre documentos inexistentes (`404`), sin acceso (`403`) o con el catálogo caído (`503`). En estas pruebas Redis es real y `catalog_service` se sustituye por un transporte simulado (`httpx.MockTransport`), de modo que el *job* no necesita levantar el catálogo.
-4. **`build-and-push` (empaquetado y publicación, depende de `integration-tests`):**
+     - `catalog_service`: comprueba `/health` y ejercita el flujo completo de un documento privado (creación en PostgreSQL, denegación `403` a un tercero, creación de solicitud de acceso, aprobación por el propietario y obtención del enlace de descarga S3), verifica que la descarga exige URL prefirmada y cubre las reglas de las solicitudes de acceso (duplicados, listado por el propietario, reapertura tras denegación y revocación), además de los códigos de error (`400` por tipo de archivo no admitido, `404` por documento o solicitud inexistente y `403` cuando quien decide no es el propietario).
+     - `tracker_service`: comprueba `/health` y valida la persistencia y el aislamiento de sesiones de lectura concurrentes para distintos usuarios sobre un mismo documento en Redis, así como el rechazo de progreso sobre documentos inexistentes (`404`), sin acceso (`403`) o con el catálogo caído (`503`), y los errores propios del servicio (`400` por páginas incoherentes y `404` por progreso inexistente). En estas pruebas Redis es real y `catalog_service` se sustituye por un transporte simulado (`httpx.MockTransport`), de modo que el *job* no necesita levantar el catálogo.
+4. **`build` (construcción en *Pull Requests*, depende de `integration-tests`):**
+   - Se ejecuta solo en eventos `pull_request` y construye las imágenes de ambos microservicios sin publicarlas, de modo que un `Dockerfile` roto se detecta antes de fusionar en `main`.
+5. **`build-and-push` (empaquetado y publicación, depende de `integration-tests`):**
    - Se ejecuta **exclusivamente** cuando el evento es un `push` sobre `refs/heads/main` (es decir, tras fusionar una *Pull Request* validada; nunca publica imágenes desde ramas en revisión).
    - Inicia sesión en **GitHub Container Registry (`ghcr.io`)** mediante `GITHUB_TOKEN`, construye las imágenes de producción de ambos microservicios y las publica con doble etiquetado: el *hash* inmutable del *commit* (`${{ github.sha }}`) para trazabilidad exacta y la etiqueta `latest`.
 

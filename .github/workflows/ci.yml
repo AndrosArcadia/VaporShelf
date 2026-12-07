@@ -7,10 +7,10 @@ on:
   pull_request:
     branches: [main]
 
-# Permisos mínimos necesarios: lectura del código y escritura para publicar en GHCR.
+# Permisos mínimos por defecto: solo lectura del código. La escritura en GHCR
+# se concede únicamente al job que publica las imágenes.
 permissions:
   contents: read
-  packages: write
 
 jobs:
   # Fase 1: análisis estático de código Python (Ruff) y buenas prácticas en Dockerfiles (Hadolint).
@@ -19,8 +19,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Misma versión que requirements-dev.txt; las reglas se leen de ruff.toml.
       - name: Lint Python code with Ruff
         uses: astral-sh/ruff-action@v1
+        with:
+          version: "0.6.9"
 
       - name: Lint catalog_service Dockerfile
         uses: hadolint/hadolint-action@v3.1.0
@@ -137,11 +140,35 @@ jobs:
           pip install -r requirements-dev.txt
           PYTHONPATH=. pytest tests/integration
 
-  # Fase 4: publicación en GHCR solo al fusionar/hacer push en main (nunca desde PRs).
+  # Fase 4a: en las Pull Requests se construyen las imágenes sin publicarlas, para
+  # detectar un Dockerfile roto antes de fusionar en main.
+  build:
+    runs-on: ubuntu-latest
+    needs: integration-tests
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build catalog_service
+        uses: docker/build-push-action@v6
+        with:
+          context: ./catalog_service
+          push: false
+
+      - name: Build tracker_service
+        uses: docker/build-push-action@v6
+        with:
+          context: ./tracker_service
+          push: false
+
+  # Fase 4b: publicación en GHCR solo al fusionar/hacer push en main (nunca desde PRs).
   build-and-push:
     runs-on: ubuntu-latest
     needs: integration-tests
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
 

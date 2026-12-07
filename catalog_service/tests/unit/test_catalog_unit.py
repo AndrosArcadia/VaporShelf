@@ -1,4 +1,5 @@
 import pytest
+
 from app.logic import (
     AccessRequestConflictError,
     can_user_access_document,

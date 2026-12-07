@@ -1,8 +1,9 @@
 import httpx
 import pytest
+from fastapi.testclient import TestClient
+
 from app import main
 from app.main import app
-from fastapi.testclient import TestClient
 
 client = TestClient(app)
 
@@ -81,3 +82,13 @@ def test_progress_when_catalog_unavailable(monkeypatch):
     progress = {"user_id": "usr-102", "current_page": 1, "total_pages": 10}
     res = client.put("/documents/doc-1/progress", json=progress)
     assert res.status_code == 503
+
+
+def test_progress_error_responses():
+    invalid = {"user_id": "usr-102", "current_page": 20, "total_pages": 10}
+    assert client.put("/documents/doc-1/progress", json=invalid).status_code == 400
+
+    missing = client.get(
+        "/documents/doc-sin-progreso/progress", params={"user_id": "usr-102"}
+    )
+    assert missing.status_code == 404

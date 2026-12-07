@@ -1,4 +1,5 @@
 import pytest
+
 from app.logic import (
     CatalogUnavailableError,
     DocumentAccessDeniedError,

@@ -1,6 +1,7 @@
 import httpx
-from app.main import app
 from fastapi.testclient import TestClient
+
+from app.main import app
 
 client = TestClient(app)
 
@@ -145,3 +146,34 @@ def test_access_request_reopen_and_revoke():
     client.put(decision_url, json={"owner_id": "usr-101", "approved": False})
     revoked = client.get(f"/documents/{doc_id}", params={"user_id": "usr-102"})
     assert revoked.status_code == 403
+
+
+def test_catalog_error_responses():
+    invalid_type = client.post(
+        "/documents",
+        json={"title": "Ejecutable", "file_type": "exe", "owner_id": "usr-101"},
+    )
+    assert invalid_type.status_code == 400
+
+    assert client.get("/documents/doc-inexistente").status_code == 404
+    missing_req = client.post(
+        "/documents/doc-inexistente/access-requests",
+        json={"requester_id": "usr-102"},
+    )
+    assert missing_req.status_code == 404
+
+    create_res = client.post(
+        "/documents",
+        json={"title": "Errores", "file_type": "pdf", "owner_id": "usr-101"},
+    )
+    doc_id = create_res.json()["id"]
+    requests_url = f"/documents/{doc_id}/access-requests"
+    decision_url = f"{requests_url}/usr-102"
+    approval = {"owner_id": "usr-101", "approved": True}
+
+    no_request = client.put(decision_url, json=approval)
+    assert no_request.status_code == 404
+
+    client.post(requests_url, json={"requester_id": "usr-102"})
+    not_owner = client.put(decision_url, json={**approval, "owner_id": "usr-102"})
+    assert not_owner.status_code == 403
