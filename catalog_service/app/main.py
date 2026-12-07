@@ -3,15 +3,22 @@ import io
 import os
 import uuid
 from datetime import timedelta
+from typing import Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
 from minio import Minio
 from pydantic import BaseModel
-from sqlalchemy import Boolean, Column, String, create_engine
+from sqlalchemy import Boolean, Column, String, UniqueConstraint, create_engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-from app.logic import can_user_access_document, validate_file_type
+from app.logic import (
+    AccessRequestConflictError,
+    can_user_access_document,
+    validate_access_request,
+    validate_file_type,
+)
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./catalog.db")
 MINIO_ENDPOINT = os.getenv("MINIO_ENDPOINT", "localhost:9000")
@@ -46,6 +53,8 @@ class DocumentModel(Base):
 
 class AccessRequestModel(Base):
     __tablename__ = "access_requests"
+    # Una única solicitud por usuario y documento, también ante peticiones concurrentes.
+    __table_args__ = (UniqueConstraint("document_id", "requester_id"),)
     id = Column(String, primary_key=True, index=True)
     document_id = Column(String, index=True, nullable=False)
     requester_id = Column(String, index=True, nullable=False)
@@ -210,21 +219,88 @@ def request_document_access(document_id: str, payload: AccessRequestCreate):
         if not doc:
             raise HTTPException(status_code=404, detail="Document not found")
 
-        req_id = str(uuid.uuid4())
-        access_req = AccessRequestModel(
-            id=req_id,
-            document_id=document_id,
-            requester_id=payload.requester_id,
-            status="pending",
+        access_req = (
+            db.query(AccessRequestModel)
+            .filter(
+                AccessRequestModel.document_id == document_id,
+                AccessRequestModel.requester_id == payload.requester_id,
+            )
+            .first()
         )
-        db.add(access_req)
-        db.commit()
+
+        try:
+            validate_access_request(
+                doc.is_private,
+                doc.owner_id,
+                payload.requester_id,
+                access_req.status if access_req else None,
+            )
+        except AccessRequestConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        # Una solicitud denegada (o revocada) se reabre en lugar de duplicarse.
+        if access_req:
+            access_req.status = "pending"
+        else:
+            access_req = AccessRequestModel(
+                id=str(uuid.uuid4()),
+                document_id=document_id,
+                requester_id=payload.requester_id,
+                status="pending",
+            )
+            db.add(access_req)
+
+        try:
+            db.commit()
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=409, detail="Access request already exists"
+            ) from exc
+
         return {
-            "request_id": req_id,
+            "request_id": access_req.id,
             "document_id": document_id,
             "requester_id": payload.requester_id,
             "status": "pending",
         }
+    finally:
+        db.close()
+
+
+@app.get("/documents/{document_id}/access-requests")
+def list_document_access_requests(
+    document_id: str,
+    owner_id: str,
+    status: Literal["pending", "approved", "denied"] | None = None,
+):
+    db = get_db()
+    try:
+        doc = db.query(DocumentModel).filter(DocumentModel.id == document_id).first()
+        if not doc:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if doc.owner_id != owner_id:
+            raise HTTPException(
+                status_code=403, detail="Only owner can list access requests"
+            )
+
+        query = db.query(AccessRequestModel).filter(
+            AccessRequestModel.document_id == document_id
+        )
+        if status:
+            query = query.filter(AccessRequestModel.status == status)
+
+        return [
+            {
+                "request_id": row.id,
+                "document_id": row.document_id,
+                "requester_id": row.requester_id,
+                "status": row.status,
+            }
+            for row in query.all()
+        ]
     finally:
         db.close()
 

@@ -81,7 +81,7 @@ Registra un nuevo documento en el catálogo.
 Obtiene los metadatos y el enlace de descarga (`download_url`) de un documento si es público, si el solicitante es su propietario o si dispone de acceso aprobado. En caso contrario devuelve `403 Forbidden`. El enlace es una URL prefirmada (*presigned URL*) con validez de 15 minutos: el almacenamiento S3 rechaza cualquier descarga sin firma, de modo que el control de acceso no puede eludirse conociendo el identificador del documento.
 
 #### `POST /documents/{document_id}/access-requests`
-Registra una solicitud de permiso de lectura sobre un documento privado.
+Registra una solicitud de permiso de lectura sobre un documento privado. Existe una única solicitud por usuario y documento: si ya está pendiente o aprobada devuelve `409 Conflict`, y si fue denegada (o revocada) se reabre como `pending`. Devuelve `400 Bad Request` si el documento es público o si el solicitante es su propietario.
 - **Payload de solicitud (JSON):**
   ```json
   {
@@ -89,8 +89,11 @@ Registra una solicitud de permiso de lectura sobre un documento privado.
   }
   ```
 
+#### `GET /documents/{document_id}/access-requests?owner_id={owner_id}&status={status}`
+Permite al propietario consultar las solicitudes de acceso de su documento, opcionalmente filtradas por estado (`pending`, `approved` o `denied`). Devuelve `403 Forbidden` si quien consulta no es el propietario.
+
 #### `PUT /documents/{document_id}/access-requests/{requester_id}`
-Permite al propietario del documento aprobar o denegar una solicitud de acceso pendiente.
+Permite al propietario del documento aprobar o denegar una solicitud de acceso. Denegar una solicitud ya aprobada (`"approved": false`) revoca el acceso concedido.
 - **Payload de solicitud (JSON):**
   ```json
   {
@@ -290,11 +293,11 @@ El flujo de trabajo `.github/workflows/ci.yml` (`CI - Build, Test and Publish`) 
    - Ejecuta **Hadolint** (`hadolint/hadolint-action@v3.1.0`) sobre `catalog_service/Dockerfile` y `tracker_service/Dockerfile` para garantizar las buenas prácticas de contenerización.
 2. **`unit-tests` (pruebas unitarias, depende de `lint`):**
    - Configura Python 3.12 y ejecuta `pytest tests/unit` en ambos microservicios sin dependencias de red ni bases de datos:
-     - `catalog_service`: valida la normalización y filtrado de extensiones de archivo (`pdf`, `epub`, rechazo de `exe`) y la matriz de control de acceso (documentos públicos, propietarios, usuarios no autorizados y usuarios aprobados).
+     - `catalog_service`: valida la normalización y filtrado de extensiones de archivo (`pdf`, `epub`, rechazo de `exe`) la matriz de control de acceso (documentos públicos, propietarios, usuarios no autorizados y usuarios aprobados) y las reglas de las solicitudes de acceso (rechazo sobre documentos públicos o propios y conflicto ante solicitudes pendientes o aprobadas).
      - `tracker_service`: valida el cálculo del porcentaje de lectura, el rechazo de rangos de páginas inválidos y la construcción de claves en Redis (`progress:{user_id}:{doc_id}`).
 3. **`integration-tests` (pruebas de integración, depende de `unit-tests`):**
    - Levanta instancias reales de **PostgreSQL 16**, **Redis 7** y **SeaweedFS (S3)** en el *runner* y ejecuta `pytest tests/integration`:
-     - `catalog_service`: comprueba `/health` y ejercita el flujo completo de un documento privado (creación en PostgreSQL, denegación `403` a un tercero, creación de solicitud de acceso, aprobación por el propietario y obtención del enlace de descarga S3).
+     - `catalog_service`: comprueba `/health` y ejercita el flujo completo de un documento privado (creación en PostgreSQL, denegación `403` a un tercero, creación de solicitud de acceso, aprobación por el propietario y obtención del enlace de descarga S3), verifica que la descarga exige URL prefirmada y cubre las reglas de las solicitudes de acceso (duplicados, listado por el propietario, reapertura tras denegación y revocación).
      - `tracker_service`: comprueba `/health` y valida la persistencia y el aislamiento de sesiones de lectura concurrentes para distintos usuarios sobre un mismo documento en Redis.
 4. **`build-and-push` (empaquetado y publicación, depende de `integration-tests`):**
    - Se ejecuta **exclusivamente** cuando el evento es un `push` sobre `refs/heads/main` (es decir, tras fusionar una *Pull Request* validada; nunca publica imágenes desde ramas en revisión).
