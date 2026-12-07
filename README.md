@@ -60,37 +60,86 @@ Ambos microservicios exponen documentación interactiva OpenAPI/Swagger automát
 
 > **Identidad simulada:** En esta fase no se implementa autenticación. La identidad del usuario se declara explícitamente en cada petición (`user_id`, `owner_id` o `requester_id`) y el servicio confía en ella, por lo que un cliente podría suplantar a otro usuario. En un despliegue real, el *API Gateway* / *Ingress* (rol de Intermediario) validaría un token y propagaría la identidad verificada a los microservicios.
 
+Los errores siguen el formato estándar de FastAPI (`{"detail": "..."}`); las peticiones con un cuerpo o parámetros mal formados devuelven `422 Unprocessable Entity`.
+
 ### Microservicio 1: *Catalog & Identity Service* (`:8000`)
 
 #### `GET /health`
-Comprueba el estado de salud del microservicio (`{"status": "ok"}`).
+Comprueba el estado de salud del microservicio.
+- **Respuesta `200 OK`:** `{"status": "ok"}`
 
 #### `POST /documents`
-Registra un nuevo documento en el catálogo.
+Registra un nuevo documento en el catálogo y sube su contenido al almacenamiento S3. El campo `content_base64` es opcional y contiene el archivo codificado en Base64; si se omite, se almacena un contenido de marcador de posición. `is_private` toma por defecto el valor `true`.
 - **Payload de solicitud (JSON):**
   ```json
   {
     "title": "Arquitectura Cloud Native",
     "is_private": true,
     "file_type": "pdf",
+    "owner_id": "usr-101",
+    "content_base64": "JVBERi0xLjQK..."
+  }
+  ```
+- **Respuesta `201 Created` (JSON):**
+  ```json
+  {
+    "id": "3f6c2a1e-8b4d-4c9e-9a7f-1d2e3b4c5a60",
+    "title": "Arquitectura Cloud Native",
+    "is_private": true,
+    "file_type": "pdf",
     "owner_id": "usr-101"
   }
   ```
+- **Errores:** `400 Bad Request` si el tipo de archivo no es `pdf` ni `epub`.
 
 #### `GET /documents/{document_id}?user_id={user_id}`
-Obtiene los metadatos y el enlace de descarga (`download_url`) de un documento si es público, si el solicitante es su propietario o si dispone de acceso aprobado. En caso contrario devuelve `403 Forbidden`. El enlace es una URL prefirmada (*presigned URL*) con validez de 15 minutos: el almacenamiento S3 rechaza cualquier descarga sin firma, de modo que el control de acceso no puede eludirse conociendo el identificador del documento.
+Obtiene los metadatos y el enlace de descarga (`download_url`) de un documento si es público, si el solicitante es su propietario o si dispone de acceso aprobado. El enlace es una URL prefirmada (*presigned URL*) con validez de 15 minutos: el almacenamiento S3 rechaza cualquier descarga sin firma, de modo que el control de acceso no puede eludirse conociendo el identificador del documento.
+- **Respuesta `200 OK` (JSON):**
+  ```json
+  {
+    "id": "3f6c2a1e-8b4d-4c9e-9a7f-1d2e3b4c5a60",
+    "title": "Arquitectura Cloud Native",
+    "is_private": true,
+    "file_type": "pdf",
+    "owner_id": "usr-101",
+    "download_url": "http://localhost:9000/vaporshelf-docs/3f6c2a1e-8b4d-4c9e-9a7f-1d2e3b4c5a60.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=900&X-Amz-Signature=..."
+  }
+  ```
+- **Errores:** `403 Forbidden` si el usuario no tiene acceso al documento privado y `404 Not Found` si el documento no existe.
 
 #### `POST /documents/{document_id}/access-requests`
-Registra una solicitud de permiso de lectura sobre un documento privado. Existe una única solicitud por usuario y documento: si ya está pendiente o aprobada devuelve `409 Conflict`, y si fue denegada (o revocada) se reabre como `pending`. Devuelve `400 Bad Request` si el documento es público o si el solicitante es su propietario.
+Registra una solicitud de permiso de lectura sobre un documento privado. Existe una única solicitud por usuario y documento: si fue denegada (o revocada) se reabre como `pending`, conservando su identificador.
 - **Payload de solicitud (JSON):**
   ```json
   {
     "requester_id": "usr-102"
   }
   ```
+- **Respuesta `201 Created` (JSON):**
+  ```json
+  {
+    "request_id": "9b1d7e42-5c3a-4f8e-b6d2-7a0c1e9f3b85",
+    "document_id": "3f6c2a1e-8b4d-4c9e-9a7f-1d2e3b4c5a60",
+    "requester_id": "usr-102",
+    "status": "pending"
+  }
+  ```
+- **Errores:** `400 Bad Request` si el documento es público o si el solicitante es su propietario, `404 Not Found` si el documento no existe y `409 Conflict` si ya hay una solicitud pendiente o aprobada.
 
 #### `GET /documents/{document_id}/access-requests?owner_id={owner_id}&status={status}`
-Permite al propietario consultar las solicitudes de acceso de su documento, opcionalmente filtradas por estado (`pending`, `approved` o `denied`). Devuelve `403 Forbidden` si quien consulta no es el propietario.
+Permite al propietario consultar las solicitudes de acceso de su documento, opcionalmente filtradas por estado (`pending`, `approved` o `denied`).
+- **Respuesta `200 OK` (JSON):**
+  ```json
+  [
+    {
+      "request_id": "9b1d7e42-5c3a-4f8e-b6d2-7a0c1e9f3b85",
+      "document_id": "3f6c2a1e-8b4d-4c9e-9a7f-1d2e3b4c5a60",
+      "requester_id": "usr-102",
+      "status": "pending"
+    }
+  ]
+  ```
+- **Errores:** `403 Forbidden` si quien consulta no es el propietario, `404 Not Found` si el documento no existe y `422 Unprocessable Entity` si el estado no es válido.
 
 #### `PUT /documents/{document_id}/access-requests/{requester_id}`
 Permite al propietario del documento aprobar o denegar una solicitud de acceso. Denegar una solicitud ya aprobada (`"approved": false`) revoca el acceso concedido.
@@ -101,16 +150,26 @@ Permite al propietario del documento aprobar o denegar una solicitud de acceso. 
     "approved": true
   }
   ```
+- **Respuesta `200 OK` (JSON):**
+  ```json
+  {
+    "document_id": "3f6c2a1e-8b4d-4c9e-9a7f-1d2e3b4c5a60",
+    "requester_id": "usr-102",
+    "status": "approved"
+  }
+  ```
+- **Errores:** `403 Forbidden` si quien decide no es el propietario y `404 Not Found` si no existe el documento o la solicitud.
 
 ---
 
 ### Microservicio 2: *Reading Tracker Service* (`:8001`)
 
 #### `GET /health`
-Comprueba el estado de salud del microservicio (`{"status": "ok"}`).
+Comprueba el estado de salud del microservicio.
+- **Respuesta `200 OK`:** `{"status": "ok"}`
 
 #### `PUT /documents/{document_id}/progress`
-Actualiza la posición o página de lectura de un usuario para un documento concreto y valida la coherencia de los números de página (`400 Bad Request`). Antes de guardar, consulta a `catalog_service`: devuelve `404 Not Found` si el documento no existe, `403 Forbidden` si el usuario no tiene acceso, `502 Bad Gateway` si el catálogo responde de forma inesperada y `503 Service Unavailable` si no está disponible.
+Actualiza la posición o página de lectura de un usuario para un documento concreto, valida la coherencia de los números de página y calcula el porcentaje de lectura. Antes de guardar, consulta a `catalog_service` si el documento existe y si el usuario tiene acceso.
 - **Payload de solicitud (JSON):**
   ```json
   {
@@ -119,9 +178,22 @@ Actualiza la posición o página de lectura de un usuario para un documento conc
     "total_pages": 300
   }
   ```
+- **Respuesta `200 OK` (JSON):**
+  ```json
+  {
+    "document_id": "3f6c2a1e-8b4d-4c9e-9a7f-1d2e3b4c5a60",
+    "user_id": "usr-102",
+    "current_page": 42,
+    "total_pages": 300,
+    "percentage": 14.0
+  }
+  ```
+- **Errores:** `400 Bad Request` si las páginas son incoherentes, `403 Forbidden` si el usuario no tiene acceso, `404 Not Found` si el documento no existe, `502 Bad Gateway` si el catálogo responde de forma inesperada y `503 Service Unavailable` si no está disponible.
 
 #### `GET /documents/{document_id}/progress?user_id={user_id}`
 Recupera el último punto de lectura guardado para el usuario indicado y su porcentaje calculado.
+- **Respuesta `200 OK` (JSON):** el mismo cuerpo que devuelve `PUT /documents/{document_id}/progress`.
+- **Errores:** `404 Not Found` si el usuario no tiene progreso registrado para el documento.
 
 ---
 
@@ -171,7 +243,7 @@ Cada microservicio cuenta con su propio `Dockerfile` de producción (`catalog_se
 - **Construcción multietapa (*multi-stage builds*):**
   - *Etapa 1 (`builder`):* Instala las dependencias de Python en un prefijo aislado (`/install`) utilizando `pip install --no-cache-dir`, evitando conservar cachés de descarga en la imagen.
   - *Etapa 2 (`runtime`):* Parte de una imagen limpia y copia únicamente los paquetes ya instalados desde `builder` hacia `/usr/local` junto con el directorio `app/`, reduciendo la superficie de ataque y el tamaño final del artefacto.
-- **Elección de imagen base minimalista (`python:3.12-slim`):** Se ha elegido la variante `slim` basada en Debian frente a la imagen completa `python:3.12` (mucho más pesada) y frente a `python:3.12-alpine`. Aunque Alpine es ligeramente más ligera en disco, utiliza `musl libc` en lugar de `glibc`, lo que suele obligar a compilar desde código fuente librerías nativas de Python (como `psycopg2-binary` o `pydantic`), añadiendo compiladores al contenedor y complicando la reproducibilidad. `python:3.12-slim` ofrece un tamaño contenido aprovechando *wheels* precompilados oficiales.
+- **Elección de imagen base minimalista (`python:3.12-slim`):** Se ha elegido la variante `slim` basada en Debian frente a la imagen completa `python:3.12` (mucho más pesada) y frente a `python:3.12-alpine`. Aunque Alpine es algo más ligera en disco, utiliza `musl libc` en lugar de `glibc`. Las dependencias actuales con código nativo (`psycopg2-binary` o `pydantic-core`) publican *wheels* precompilados también para `musl` (`musllinux`), pero no todo el ecosistema lo hace: cualquier dependencia futura que solo ofrezca *wheels* `manylinux` obligaría a compilarla desde código fuente, añadiendo compiladores a la etapa de construcción y complicando la reproducibilidad. Además, `musl` difiere de `glibc` en aspectos como la resolución DNS o el asignador de memoria, lo que puede provocar diferencias de comportamiento y rendimiento. `python:3.12-slim` ofrece un tamaño contenido con la compatibilidad de `glibc`, y la diferencia de tamaño frente a Alpine se reduce una vez instaladas las dependencias.
 - **Optimización de la caché de capas:** En la etapa de compilación se copia primero `requirements.txt` y se ejecutan las instalaciones antes de copiar el código fuente `app/`. Así, los cambios frecuentes en la lógica de la aplicación no invalidan la capa de dependencias.
 - **Principio de mínimo privilegio (usuario no root):** Se crea explícitamente un grupo y un usuario sin privilegios (`appgroup` y `appuser`) con identificador numérico fijo (`10001:10001`) y se cambia el contexto de ejecución con `USER 10001:10001`. De este modo el proceso `uvicorn` nunca se ejecuta como `root`. Además, el usuario se crea sin directorio personal (`--no-create-home`) y sin *shell* de inicio de sesión (`/usr/sbin/nologin`), ya que el proceso no los necesita.
 - **Variables de entorno de Python:** La etapa de ejecución define `PYTHONUNBUFFERED=1`, para que los *logs* se emitan sin búfer y aparezcan al instante en `docker logs`, y `PYTHONDONTWRITEBYTECODE=1`, para no generar archivos `.pyc` en tiempo de ejecución.
