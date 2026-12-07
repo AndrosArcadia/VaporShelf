@@ -92,8 +92,13 @@ services:
     environment:
       REDIS_HOST: ${REDIS_HOST}
       REDIS_PORT: ${REDIS_PORT}
+      # Comunicación REST interna con el catálogo por DNS de la red de contenedores.
+      CATALOG_SERVICE_URL: http://catalog_service:8000
     depends_on:
       redis:
+        condition: service_healthy
+      # El tracker valida cada documento contra el catálogo antes de registrar progreso.
+      catalog_service:
         condition: service_healthy
     networks:
       - vaporshelf_net
