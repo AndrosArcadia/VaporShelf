@@ -29,15 +29,19 @@ La solución se alinea con las 5 características esenciales de la computación 
 
 ## 3. Mapeo de actores y roles NIST SP 500-292
 
-Conforme al estándar **NIST SP 500-292**, se establecen los siguientes roles:
+Conforme al estándar **NIST SP 500-292**, los actores son personas u organizaciones (no componentes técnicos). En VaporShelf conviene destacar que la propia aplicación ocupa un doble papel: es **proveedor** de un servicio SaaS para los lectores y, a la vez, **consumidor** de la IaaS/PaaS del proveedor *cloud* sobre la que se despliega.
 
-| Rol | Componente / entidad | Función en el sistema | Impacto económico / operativo |
+| Rol | Actor (entidad) | Papel en VaporShelf | Impacto económico / operativo |
 | :--- | :--- | :--- | :--- |
-| **Consumidor** | Usuario lector / autor | Consume *endpoints* REST para subir documentos y registrar su lectura. | Reduce la necesidad de almacenamiento físico e infraestructura propia. |
-| **Proveedor** | Infraestructura *cloud* (AWS / GCP / K8s) | Proporciona el entorno de ejecución, contenedores, persistencia y almacenamiento de objetos. | Costes escalables bajo modelo *pay-as-you-go* optimizando costes fijos. |
-| **Intermediario** | API Gateway / Ingress | Encaminamiento de tráfico, autenticación unificada y balanceo de carga. | Minimiza el acoplamiento y simplifica la gestión de seguridad centralizada. |
-| **Auditor** | Sistema de *logs* y observabilidad | Evaluación del rendimiento, cumplimiento de métricas de servicio y seguridad. | Garantiza la trazabilidad del sistema y detección de anomalías. |
-| **Operador** | Redes y proveedores de conectividad | Infraestructura de red que garantiza la transmisión de datos entre cliente y la nube. | Determina latencias en el envío de páginas y descarga de archivos. |
+| **Consumidor** | Lectores y autores (personas u organizaciones como bibliotecas o academias); a su vez, el equipo de VaporShelf consume la IaaS/PaaS del proveedor *cloud*. | Suben, comparten y leen documentos desde cualquier dispositivo mediante la API REST. | Pagan por uso o suscripción en lugar de mantener almacenamiento e infraestructura propios (de CAPEX a OPEX). |
+| **Proveedor** | Doble nivel: VaporShelf, como proveedor SaaS para los lectores; y el proveedor IaaS/PaaS (nube pública como AWS o GCP, o la nube privada del Hito 3), que aporta cómputo, red y almacenamiento. | VaporShelf opera los microservicios; el proveedor *cloud* ejecuta los contenedores, la base de datos y el almacenamiento S3. | VaporShelf paga por horas de cómputo, GB/mes de almacenamiento y tráfico de salida. Los costes crecen con el uso real en lugar de dimensionarse para el pico. |
+| **Intermediario** | Entidad que agrega o intermedia servicios, como un *marketplace cloud* o una plataforma institucional (por ejemplo, el portal de una biblioteca universitaria) que integra VaporShelf con su sistema de identidad. | Ofrece VaporShelf junto a otros servicios. El API Gateway/Ingress es el componente técnico donde se materializaría la intermediación (autenticación unificada y encaminamiento). | Cobra una comisión o margen, pero reduce los costes de integración, captación y negociación para ambas partes. |
+| **Auditor** | Entidad independiente que evalúa seguridad, privacidad y cumplimiento: auditor externo de RGPD, ENS o ISO 27001. | Verifica el control de acceso a documentos privados, la protección de datos y el cumplimiento del SLA, usando los *logs* y métricas como evidencia. | Supone un coste de auditoría, pero es requisito para clientes institucionales y evita sanciones (RGPD). |
+| **Operador** | Operadores de telecomunicaciones e ISP que transportan los datos entre los dispositivos y la nube. | Transportan las peticiones REST y las descargas de documentos desde S3. | Determinan la latencia y el ancho de banda. El tráfico de salida de las descargas es uno de los costes variables principales que factura el proveedor. |
+
+### Análisis del impacto económico
+
+El almacenamiento de documentos (GB/mes) y el tráfico de salida de las descargas dominan el coste variable de VaporShelf. Las URL prefirmadas lo abaratan, ya que la descarga viaja directamente desde el almacenamiento S3 al cliente sin pasar por los microservicios ni consumir su cómputo. Por su parte, `tracker_service`, que concentra la mayoría de las peticiones (una por cada cambio de página), puede escalar de forma independiente del catálogo, de modo que solo se paga capacidad adicional donde realmente se necesita. Por último, el servicio medido permitiría establecer cuotas de almacenamiento y facturación por usuario.
 
 ---
 
