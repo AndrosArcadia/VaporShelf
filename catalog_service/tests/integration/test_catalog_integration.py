@@ -1,3 +1,4 @@
+import httpx
 from app.main import app
 from fastapi.testclient import TestClient
 
@@ -39,3 +40,27 @@ def test_private_document_workflow():
     ok_res = client.get(f"/documents/{doc_id}", params={"user_id": "usr-102"})
     assert ok_res.status_code == 200
     assert doc_id in ok_res.json()["download_url"]
+
+
+def test_download_url_requires_signature():
+    payload = {
+        "title": "Patrones de seguridad",
+        "is_private": True,
+        "file_type": "pdf",
+        "owner_id": "usr-101",
+    }
+    create_res = client.post("/documents", json=payload)
+    assert create_res.status_code == 201
+    doc_id = create_res.json()["id"]
+
+    get_res = client.get(f"/documents/{doc_id}", params={"user_id": "usr-101"})
+    assert get_res.status_code == 200
+    download_url = get_res.json()["download_url"]
+
+    signed_res = httpx.get(download_url)
+    assert signed_res.status_code == 200
+    assert signed_res.content == b"VaporShelf placeholder for Patrones de seguridad"
+
+    # Sin firma, el almacenamiento debe rechazar la descarga del documento.
+    unsigned_res = httpx.get(download_url.split("?")[0])
+    assert unsigned_res.status_code == 403

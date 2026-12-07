@@ -87,14 +87,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # GitHub Actions no soporta la clave 'command:' dentro de 'services:'.
-      # Se lanza SeaweedFS con docker run para pasar los flags S3 e -ip.bind=0.0.0.0.
+      # GitHub Actions no soporta 'command:' ni montar archivos del repositorio en 'services:'.
+      # Se lanza SeaweedFS con docker run usando el mismo entrypoint con autenticación S3 que en local.
       - name: Start SeaweedFS (S3-compatible storage)
         run: |
           docker run -d --name seaweedfs \
             -p 9000:9000 \
+            -e MINIO_ROOT_USER=testminio \
+            -e MINIO_ROOT_PASSWORD=testminiopassword \
+            -v "$PWD/seaweedfs/entrypoint.sh:/etc/seaweedfs/entrypoint.sh:ro" \
+            --entrypoint /bin/sh \
             chrislusf/seaweedfs:latest \
-            server -dir=/data -ip.bind=0.0.0.0 -filer -s3 -s3.port=9000
+            /etc/seaweedfs/entrypoint.sh
           for i in $(seq 1 30); do
             if curl -s http://127.0.0.1:9000/ >/dev/null; then
               echo "SeaweedFS S3 listo"

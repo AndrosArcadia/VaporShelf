@@ -2,6 +2,8 @@ import base64
 import io
 import os
 import uuid
+from datetime import timedelta
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
 from minio import Minio
@@ -17,6 +19,11 @@ MINIO_PUBLIC_URL = os.getenv("MINIO_PUBLIC_URL", "http://localhost:9000")
 MINIO_ACCESS_KEY = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
 MINIO_SECRET_KEY = os.getenv("MINIO_SECRET_KEY", "minioadmin")
 MINIO_BUCKET = os.getenv("MINIO_BUCKET", "vaporshelf-docs")
+MINIO_REGION = os.getenv("MINIO_REGION", "us-east-1")
+
+# Validez de los enlaces de descarga: limita el tiempo durante el que un enlace
+# compartido o filtrado permite acceder a un documento privado.
+DOWNLOAD_URL_EXPIRES = timedelta(minutes=15)
 
 connect_args = (
     {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
@@ -63,6 +70,20 @@ def get_minio_client() -> Minio:
     if not client.bucket_exists(MINIO_BUCKET):
         client.make_bucket(MINIO_BUCKET)
     return client
+
+
+def get_public_minio_client() -> Minio:
+    # La firma SigV4 incluye el host, por lo que el enlace se firma contra la URL
+    # pública que usará el navegador y no contra el endpoint interno. La región
+    # explícita evita que el cliente la consulte por red al firmar.
+    public_url = urlparse(MINIO_PUBLIC_URL)
+    return Minio(
+        public_url.netloc,
+        access_key=MINIO_ACCESS_KEY,
+        secret_key=MINIO_SECRET_KEY,
+        secure=public_url.scheme == "https",
+        region=MINIO_REGION,
+    )
 
 
 app = FastAPI(title="VaporShelf - Catalog & Identity Service")
@@ -161,13 +182,21 @@ def get_document(document_id: str, user_id: str = "usr-101"):
                 status_code=403, detail="Access denied to private document"
             )
 
+        # URL prefirmada y temporal: el bucket no admite acceso anónimo, así que
+        # solo quien supera el control de acceso anterior obtiene un enlace válido.
+        download_url = get_public_minio_client().presigned_get_object(
+            MINIO_BUCKET,
+            f"{doc.id}.{doc.file_type}",
+            expires=DOWNLOAD_URL_EXPIRES,
+        )
+
         return {
             "id": doc.id,
             "title": doc.title,
             "is_private": doc.is_private,
             "file_type": doc.file_type,
             "owner_id": doc.owner_id,
-            "download_url": f"{MINIO_PUBLIC_URL}/{MINIO_BUCKET}/{doc.id}.{doc.file_type}",
+            "download_url": download_url,
         }
     finally:
         db.close()

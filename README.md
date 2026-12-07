@@ -58,6 +58,8 @@ El sistema está diseñado como una arquitectura de microservicios con separaci�
 
 Ambos microservicios exponen documentación interactiva OpenAPI/Swagger automáticamente en `/docs` una vez levantado el entorno.
 
+> **Identidad simulada:** En esta fase no se implementa autenticación. La identidad del usuario se declara explícitamente en cada petición (`user_id`, `owner_id` o `requester_id`) y el servicio confía en ella, por lo que un cliente podría suplantar a otro usuario. En un despliegue real, el *API Gateway* / *Ingress* (rol de Intermediario) validaría un token y propagaría la identidad verificada a los microservicios.
+
 ### Microservicio 1: *Catalog & Identity Service* (`:8000`)
 
 #### `GET /health`
@@ -76,7 +78,7 @@ Registra un nuevo documento en el catálogo.
   ```
 
 #### `GET /documents/{document_id}?user_id={user_id}`
-Obtiene los metadatos y el enlace de descarga (`download_url`) de un documento si es público, si el solicitante es su propietario o si dispone de acceso aprobado. En caso contrario devuelve `403 Forbidden`.
+Obtiene los metadatos y el enlace de descarga (`download_url`) de un documento si es público, si el solicitante es su propietario o si dispone de acceso aprobado. En caso contrario devuelve `403 Forbidden`. El enlace es una URL prefirmada (*presigned URL*) con validez de 15 minutos: el almacenamiento S3 rechaza cualquier descarga sin firma, de modo que el control de acceso no puede eludirse conociendo el identificador del documento.
 
 #### `POST /documents/{document_id}/access-requests`
 Registra una solicitud de permiso de lectura sobre un documento privado.
@@ -132,6 +134,8 @@ Recupera el último punto de lectura guardado para el usuario indicado y su porc
 │       └── ci.yml                    # Pipeline de integración continua y publicación en GHCR
 ├── assets/
 │   └── diagrama_de_arquitectura.png  # Diagrama formal de la arquitectura
+├── seaweedfs/
+│   └── entrypoint.sh                 # Arranque de SeaweedFS con identidades S3 (sin acceso anónimo)
 ├── catalog_service/
 │   ├── app/                          # Código fuente FastAPI, lógica de acceso y clientes BD/S3
 │   ├── tests/
@@ -180,7 +184,7 @@ El archivo `compose.yaml` permite desplegar el ecosistema completo de `VaporShel
 | `tracker_service` | Build local (`./tracker_service`) | `8001:8001` | API REST de seguimiento de lectura multiusuario. |
 | `postgres` | `postgres:16-alpine` | *Solo red interna (`5432`)* | Almacenamiento relacional de metadatos y solicitudes (`postgres_data`). |
 | `redis` | `redis:7-alpine` | *Solo red interna (`6379`)* | Almacenamiento rápido del progreso de lectura con AOF (`redis_data`). |
-| `minio` | `chrislusf/seaweedfs:latest` | `9000:9000` (S3), `8888:8888` (*Filer* web) | Almacenamiento de objetos compatible con S3 (`minio_data`). |
+| `minio` | `chrislusf/seaweedfs:latest` | `9000:9000` (S3) | Almacenamiento de objetos compatible con S3 con autenticación obligatoria (`minio_data`). |
 
 ### Aislamiento de red, volúmenes y arranque ordenado
 - **Red virtual aislada (`vaporshelf_net`):** Todos los servicios se comunican a través de una red `bridge` dedicada utilizando resolución DNS interna por nombre de servicio (`postgres`, `redis`, `minio`). Por seguridad, ni PostgreSQL ni Redis exponen puertos al equipo anfitrión.
@@ -197,8 +201,8 @@ Las credenciales y parámetros de configuración no se incrustan en el código n
 | `POSTGRES_DB` | Nombre de la base de datos de catálogo. | `vaporshelf_db` |
 | `REDIS_HOST` | *Hostname* interno del servicio Redis. | `redis` |
 | `REDIS_PORT` | Puerto de conexión a Redis. | `6379` |
-| `MINIO_ROOT_USER` | Clave de acceso (*Access Key*) del almacenamiento S3. | `minioadmin` |
-| `MINIO_ROOT_PASSWORD` | Clave secreta (*Secret Key*) del almacenamiento S3. | `changeme_minio_local` |
+| `MINIO_ROOT_USER` | Clave de acceso (*Access Key*) del almacenamiento S3, registrada como identidad en SeaweedFS y usada por `catalog_service`. | `minioadmin` |
+| `MINIO_ROOT_PASSWORD` | Clave secreta (*Secret Key*) del almacenamiento S3, registrada como identidad en SeaweedFS y usada por `catalog_service`. | `changeme_minio_local` |
 | `MINIO_BUCKET` | Nombre del *bucket* S3 para los documentos. | `vaporshelf-docs` |
 
 ---
@@ -232,7 +236,6 @@ docker compose ps
 Una vez levantado el entorno, puedes acceder a:
 - **Documentación Swagger de `catalog_service`:** `http://localhost:8000/docs`
 - **Documentación Swagger de `tracker_service`:** `http://localhost:8001/docs`
-- **Interfaz web del *Filer* de SeaweedFS:** `http://localhost:8888`
 
 Comprobación rápida de salud desde la terminal:
 
@@ -315,8 +318,10 @@ Durante la implementación del entorno *Cloud Native* y el *pipeline* de CI se t
 3. **UID y GID numéricos (`10001:10001`) en los `Dockerfile`:**
    En lugar de finalizar con `USER appuser`, ambos `Dockerfile` fijan el identificador numérico `USER 10001:10001`. Esto resuelve la regla **`DL3066`** de Hadolint y garantiza compatibilidad directa con políticas de seguridad estrictas en Kubernetes (`runAsNonRoot: true`), donde el planificador necesita comprobar numéricamente que el proceso no es `root` (`0`) antes de arrancar el contenedor. El valor `10001` evita colisiones con UIDs bajos preexistentes en imágenes base.
 4. **Arranque de SeaweedFS en un paso `docker run` dentro de `ci.yml`:**
-   En el trabajo `integration-tests` de GitHub Actions, PostgreSQL y Redis se declaran en el bloque `services:`, mientras que SeaweedFS se lanza en un paso previo mediante `docker run -d` acompañado de un bucle de espera activa sobre `http://127.0.0.1:9000/`. Esto se debe a que el bloque `services:` de GitHub Actions no soporta la directiva `command:`, imprescindible para pasar a SeaweedFS los argumentos de activación del servidor S3 (`server -dir=/data -ip.bind=0.0.0.0 -filer -s3 -s3.port=9000`).
+   En el trabajo `integration-tests` de GitHub Actions, PostgreSQL y Redis se declaran en el bloque `services:`, mientras que SeaweedFS se lanza en un paso previo mediante `docker run -d` acompañado de un bucle de espera activa sobre `http://127.0.0.1:9000/`. Esto se debe a que el bloque `services:` de GitHub Actions no soporta la directiva `command:` ni montar archivos del repositorio, ambos imprescindibles para arrancar SeaweedFS con el mismo `seaweedfs/entrypoint.sh` (y, por tanto, con la misma autenticación S3) que en el entorno local.
 5. **Normalización a minúsculas del propietario para GHCR:**
    En `build-and-push` se incluye un paso previo (`owner=${GITHUB_REPOSITORY_OWNER,,}`) porque GitHub Container Registry rechaza cualquier nombre de imagen que contenga letras mayúsculas en el nombre de usuario u organización.
 6. **Validación local en contenedor `python:3.12-slim`:**
    Las dependencias fijadas en `requirements.txt` (como `psycopg2-binary==2.9.9`) están orientadas a **Python 3.12**. En equipos anfitriones con versiones más recientes del intérprete (por ejemplo, Python 3.14), `pip` intenta compilar dichas librerías desde fuente y falla si no dispone de cabeceras del sistema como `pg_config`. Ejecutar `ruff` y `pytest` mediante un contenedor desechable `python:3.12-slim` garantiza reproducibilidad total sin contaminar el sistema operativo ni el árbol de trabajo con cachés propiedad de `root`.
+7. **Autenticación S3 en SeaweedFS y URLs prefirmadas:**
+   Sin un archivo de identidades, SeaweedFS acepta peticiones S3 anónimas, por lo que cualquiera con acceso al puerto `9000` podría leer o escribir documentos privados. Por ello, el servicio `minio` sustituye el *entrypoint* de la imagen por `seaweedfs/entrypoint.sh`, que genera en cada arranque (en `/tmp`, fuera del volumen de datos) la configuración de identidades a partir de `MINIO_ROOT_USER` y `MINIO_ROOT_PASSWORD`, y aborta si no están definidas. Como consecuencia, `catalog_service` entrega URLs prefirmadas con caducidad de 15 minutos en lugar de rutas directas al *bucket*. Puesto que la firma SigV4 incluye el *host*, los enlaces se firman contra `MINIO_PUBLIC_URL` (el *host* que usará el navegador) y no contra el *endpoint* interno `minio:9000`. Además, el puerto `8888` del *Filer* ya no se publica en el anfitrión, ya que su API HTTP da acceso a los archivos sin aplicar la autenticación S3.
