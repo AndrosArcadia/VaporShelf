@@ -29,5 +29,9 @@ cat > /tmp/s3.json <<EOF
 EOF
 
 # -ip.bind=0.0.0.0 fuerza la escucha en todas las interfaces (evita fallos en localhost).
+# SeaweedFS reserva varios volúmenes por bucket y, con el tamaño por defecto
+# (30 GB), un único nodo solo dispone de unos pocos huecos y se queda sin
+# volúmenes escribibles. Volúmenes de 1 GB y número máximo calculado según el
+# espacio libre (-volume.max=0) evitan agotarlos en el entorno local.
 exec weed server -dir=/data -ip.bind=0.0.0.0 -filer -s3 -s3.port=9000 \
-  -s3.config=/tmp/s3.json
+  -s3.config=/tmp/s3.json -master.volumeSizeLimitMB=1024 -volume.max=0
