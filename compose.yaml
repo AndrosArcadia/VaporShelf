@@ -76,6 +76,14 @@ services:
         condition: service_healthy
     networks:
       - vaporshelf_net
+    # La imagen slim no incluye curl ni wget: se consulta /health con Python, que
+    # termina con error si la petición falla o no devuelve un código 2xx.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   tracker_service:
     build: ./tracker_service
@@ -89,6 +97,12 @@ services:
         condition: service_healthy
     networks:
       - vaporshelf_net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
 # Red interna aislada: solo se exponen al host las APIs y S3, nunca Postgres ni Redis.
 networks:
