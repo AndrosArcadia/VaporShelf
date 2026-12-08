@@ -1,0 +1,2 @@
+# Copiar a backend.hcl (excluido de Git) con la contraseña elegida en bootstrap/.
+conn_str = "postgres://tfstate:CONTRASENA@127.0.0.1:5433/tfstate?sslmode=disable"

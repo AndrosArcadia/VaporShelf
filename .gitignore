@@ -218,3 +218,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Terraform (Hito 3): estado, planes, secretos y datos locales.
+# Se versionan las plantillas *.example y el archivo .terraform.lock.hcl.
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+tfplan
+backend.hcl
+crash.log
+crash.*.log
