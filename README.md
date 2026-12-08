@@ -231,6 +231,15 @@ Recupera el último punto de lectura guardado para el usuario indicado y su porc
 │   ├── Dockerfile                    # Imagen de producción multietapa (puerto 8001)
 │   ├── requirements.txt              # Dependencias de ejecución
 │   └── requirements-dev.txt          # Dependencias de desarrollo, linters y pruebas
+├── infra/                            # Hito 3: infraestructura como código (Terraform)
+│   ├── bootstrap/                    # Crea el backend remoto del estado (PostgreSQL)
+│   ├── modules/
+│   │   ├── network/                  # Subred pública y subred privada aislada
+│   │   ├── compute/                  # Microservicios construidos desde sus Dockerfiles
+│   │   └── database/                 # PostgreSQL, Redis, S3 y volúmenes persistentes
+│   ├── main.tf · variables.tf · outputs.tf · providers.tf
+│   ├── terraform.tfvars.example      # Plantilla de secretos (el .tfvars real no se versiona)
+│   └── backend.hcl.example           # Plantilla de conexión al estado remoto
 ├── .env.example                      # Plantilla de variables de entorno (sin secretos reales)
 ├── .gitignore                        # Exclusiones del repositorio (.env, .venv, cachés, etc.)
 ├── compose.yaml                      # Orquestación completa del entorno local
@@ -412,3 +421,142 @@ Durante la implementación del entorno *Cloud Native* y el *pipeline* de CI se t
    SeaweedFS reserva varios volúmenes por cada *bucket* (colección). Con el tamaño por defecto de 30 GB, un único nodo solo dispone de unos pocos huecos de volumen, que se agotan en cuanto existen dos *buckets*; a partir de ahí falla la escritura de nuevos datos (`No writable volumes and no free volumes left`). Por ello, `seaweedfs/entrypoint.sh` limita cada volumen a 1 GB y deja que el número máximo de volúmenes se calcule automáticamente según el espacio libre del disco (`-volume.max=0`).
 9. **Comunicación síncrona entre microservicios (`tracker_service` → `catalog_service`):**
    En lugar de replicar documentos o permisos en Redis, `tracker_service` consulta al catálogo en cada actualización de progreso reutilizando el *endpoint* público `GET /documents/{document_id}?user_id={user_id}`, cuyos códigos `200`, `403` y `404` ya expresan si el usuario puede acceder al documento. Así no se amplía la API ni se duplica la lógica de control de acceso. El cliente HTTP (`httpx`) es compartido, para reutilizar conexiones, y tiene un *timeout* (`CATALOG_TIMEOUT_SECONDS`, 3 s por defecto) para que una caída del catálogo se traduzca en un `503` inmediato en lugar de bloquear las peticiones. La consulta del progreso propio (`GET`) no se valida contra el catálogo para no añadir latencia a la lectura.
+
+---
+
+## 12. Infraestructura como código con Terraform (Hito 3)
+
+### Proveedor elegido: nube privada propia sobre Docker
+
+El hito admite una nube pública o una **nube privada propia**. Se ha optado por la segunda: el "proveedor" es el motor Docker del anfitrión, que Terraform gobierna a través de su API con el proveedor oficial de la comunidad [`kreuzwerker/docker`](https://registry.terraform.io/providers/kreuzwerker/docker/latest) (`~> 4.2.0`, el mismo del Seminario 3). Así no se depende de cuentas, tarjetas ni créditos para aprovisionar, y toda la infraestructura reside en el equipo del alumno. El diseño por módulos (red, cómputo y persistencia) permite sustituir el proveedor por uno de nube pública en los siguientes hitos reescribiendo solo el interior de cada módulo.
+
+### Estructura del código (`infra/`)
+
+| Archivo / módulo | Contenido |
+| --- | --- |
+| `providers.tf` | Versión de Terraform y del proveedor; backend remoto `pg`. |
+| `variables.tf` | Variables de entrada; las secretas (`postgres_password`, `s3_secret_key`) están marcadas como `sensitive` y sin valor por defecto. |
+| `main.tf` | Composición de los tres módulos. |
+| `outputs.tf` | Redes creadas y URLs de los servicios. |
+| `modules/network` | **Capa de red.** |
+| `modules/compute` | **Capa de cómputo.** |
+| `modules/database` | **Capa de persistencia.** |
+| `bootstrap/` | Servidor PostgreSQL que almacena el estado remoto (se crea una vez, con estado local, porque no puede guardarse en el backend que él mismo crea). |
+
+**Capa de red.** Se definen dos redes `bridge` que actúan como subredes de una VPC:
+
+| Recurso | Rango | Equivalencia |
+| --- | --- | --- |
+| `vaporshelf-public` | `10.10.1.0/24`, puerta de enlace `10.10.1.1` | Subred pública con ruta por defecto al exterior. |
+| `vaporshelf-private` | `10.10.2.0/24`, `internal = true` | Subred privada **sin ruta por defecto**: ni sale ni es alcanzable desde fuera (como una subred privada sin NAT). |
+
+Docker no ofrece tablas de rutas como recurso independiente; el enrutamiento se declara en cada red: la pública recibe una ruta por defecto hacia el anfitrión y la privada (`internal = true`) carece de ella. Los **grupos de seguridad** se implementan con el mismo criterio de mínimo privilegio:
+
+- PostgreSQL y Redis solo están conectados a la subred privada y **no publican ningún puerto**: solo los contenedores de cómputo, conectados a ambas subredes, pueden alcanzarlos.
+- Solo se publican los puertos de las APIs (`8000`, `8001`) y el *endpoint* S3 (`9000`, necesario para las URLs prefirmadas), y únicamente en la IP de administración `127.0.0.1` (variable `admin_ip`), nunca en todas las interfaces.
+
+**Capa de cómputo.** `catalog_service` y `tracker_service` se construyen desde los `Dockerfile` de producción del Hito 2 (usuario no root, multietapa) y se ejecutan con límite de memoria. Una huella SHA-1 del código (`app/`, `Dockerfile`, `requirements.txt`) fuerza la reconstrucción de la imagen cuando el código cambia.
+
+**Capa de persistencia.** PostgreSQL 16, Redis 7 (AOF) y SeaweedFS (S3, misma versión fijada por *digest* que en `compose.yaml`) guardan sus datos en **volúmenes gestionados** (`docker_volume`), que sobreviven a la recreación de los contenedores.
+
+### Estado remoto y aislamiento de secretos
+
+- **Backend remoto `pg`:** el estado se guarda en PostgreSQL (`vaporshelf-tfstate`, solo escucha en `127.0.0.1:5433`) en lugar de en un `terraform.tfstate` local. El backend `pg` **bloquea el estado** con *advisory locks* de PostgreSQL mientras dura cada operación, evitando condiciones de carrera entre ejecuciones concurrentes.
+- **Secretos fuera de Git:** las contraseñas se declaran como variables `sensitive` y se proporcionan en `terraform.tfvars`; la cadena de conexión del backend va en `backend.hcl`. Ambos están en `.gitignore` (junto a `*.tfstate` y `.terraform/`) y solo se versionan las plantillas `*.example`. El archivo `.terraform.lock.hcl` sí se versiona para fijar la versión exacta del proveedor.
+
+### Reproducción
+
+Requiere Terraform ≥ 1.6 (se ha usado la versión 1.17.3, también disponible como imagen oficial `hashicorp/terraform:1.17.3`) y acceso al *daemon* de Docker del anfitrión:
+
+```bash
+cd infra
+cp bootstrap/terraform.tfvars.example bootstrap/terraform.tfvars   # editar la contraseña
+cp terraform.tfvars.example terraform.tfvars                         # editar los secretos
+terraform -chdir=bootstrap init && terraform -chdir=bootstrap apply  # estado remoto
+cp backend.hcl.example backend.hcl                                   # poner la contraseña del estado
+terraform init -backend-config=backend.hcl
+terraform apply
+```
+
+### Experimento del patrón *Reconciler*
+
+**1. Estado deseado.** `terraform apply` crea los 15 recursos (2 redes, 3 volúmenes, 5 imágenes y 5 contenedores). Justo después, `terraform plan -detailed-exitcode` confirma que el estado real coincide con el código.
+
+```text
+Plan: 15 to add, 0 to change, 0 to destroy.
+...
+Apply complete! Resources: 15 added, 0 changed, 0 destroyed.
+
+$ docker network inspect (redes del proyecto)
+vaporshelf-public internal=false subnet=10.10.1.0/24
+vaporshelf-private internal=true subnet=10.10.2.0/24
+
+$ curl http://127.0.0.1:8000/health
+{"status":"ok"}
+$ curl http://127.0.0.1:8001/health
+{"status":"ok"}
+
+$ terraform plan -detailed-exitcode
+No changes. Your infrastructure matches the configuration.
+```
+
+![Estado deseado](assets/hito3/01-estado-deseado.png)
+
+**2. Inducción de *drift*.** Desde la CLI del proveedor se elimina manualmente una instancia de cómputo, simulando una intervención fuera de Terraform:
+
+```text
+$ docker rm -f vaporshelf-tracker
+vaporshelf-tracker
+
+$ docker ps (después)
+vaporshelf-seaweedfs
+vaporshelf-catalog
+vaporshelf-postgres
+vaporshelf-redis
+vaporshelf-tfstate
+```
+
+![Inducción de drift](assets/hito3/02-drift.png)
+
+**3. Fase de observación.** `terraform plan` refresca el estado real, lo compara con el código y detecta exactamente la discrepancia: falta el contenedor del *tracker*. El código de salida `2` de `-detailed-exitcode` indica que hay deriva (será la base de la auditoría automática del Hito 4).
+
+```text
+  # module.compute.docker_container.tracker will be created
+  + resource "docker_container" "tracker" {
+      ...
+Plan: 1 to add, 0 to change, 0 to destroy.
+Código de salida de plan: 2 (2 = deriva detectada)
+```
+
+![Observación](assets/hito3/03-observacion.png)
+
+**4. Fase de reconciliación.** `terraform apply` vuelve a crear solo el recurso desviado y deja intacto el resto. Un nuevo `plan` confirma que el sistema ha convergido al estado declarado:
+
+```text
+Plan: 1 to add, 0 to change, 0 to destroy.
+Apply complete! Resources: 1 added, 0 changed, 0 destroyed.
+
+$ terraform plan -detailed-exitcode
+No changes. Your infrastructure matches the configuration.
+Código de salida: 0 (0 = sin cambios)
+```
+
+![Reconciliación](assets/hito3/04-reconciliacion.png)
+
+### Verificación de apagado (*teardown*)
+
+`terraform destroy` elimina los 15 recursos y el estado queda vacío. Solo permanece el servidor del estado remoto (`vaporshelf-tfstate`), que se conserva deliberadamente para no perder el historial del estado; los contenedores `vaporshelf-main-*` que aparecen detenidos pertenecen al entorno de Docker Compose del Hito 2 y no los gestiona Terraform.
+
+```text
+Plan: 0 to add, 0 to change, 15 to destroy.
+...
+Destroy complete! Resources: 15 destroyed.
+
+$ terraform state list
+(vacío)
+```
+
+![Teardown](assets/hito3/05-teardown.png)
+
+Al ser una nube privada en el equipo del alumno no hay coste por uso, pero el *teardown* libera igualmente CPU, memoria y puertos del anfitrión al terminar cada sesión.
+
